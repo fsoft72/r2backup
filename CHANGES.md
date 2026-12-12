@@ -3,3 +3,4 @@
 ## 2026-12-12
 
 - Added design document for r2backup (`docs/superpowers/specs/2026-12-12-r2backup-design.md`).
+- Added implementation plan (`docs/superpowers/plans/2026-12-12-r2backup.md`).
