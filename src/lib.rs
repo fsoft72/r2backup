@@ -1,3 +1,5 @@
 //! r2backup: encrypted tar backups streamed to Cloudflare R2.
 
 pub mod cli;
+pub mod config;
+pub mod crypto;
