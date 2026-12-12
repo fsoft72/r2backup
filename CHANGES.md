@@ -6,3 +6,4 @@
 - Added implementation plan (`docs/superpowers/plans/2026-12-12-r2backup.md`).
 - Added project scaffold and tar-like command line parsing.
 - Added configuration loading and age key handling.
+- Added manifest format and storage interface with an in memory implementation.
