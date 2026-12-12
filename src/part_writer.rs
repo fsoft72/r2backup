@@ -47,8 +47,13 @@ impl<'a> PartWriter<'a> {
 
     /// Sends the last part and returns the upload, still to be completed.
     pub fn finish(mut self) -> anyhow::Result<(Box<dyn Upload + 'a>, Uploaded)> {
-        if !self.buffer.is_empty() {
-            self._send()?;
+        if !self.buffer.is_empty()
+            && let Err(e) = self._send()
+        {
+            return Err(match self.upload.abort() {
+                Ok(()) => e,
+                Err(abort) => e.context(format!("upload not aborted: {abort:#}")),
+            });
         }
         let uploaded = Uploaded {
             size: self.size,
@@ -140,6 +145,16 @@ mod tests {
             .and_then(|_| writer.finish().map(|_| ()));
         let err = result.unwrap_err();
         assert!(format!("{err:#}").contains("part_size_mib"), "{err:#}");
+    }
+
+    #[test]
+    fn failing_last_part_aborts_the_upload() {
+        let storage = MemoryStorage::default();
+        storage.fail_after_parts(0);
+        let mut writer = PartWriter::new(storage.start_upload("k").unwrap(), 10);
+        writer.write_all(&[1; 5]).unwrap();
+        assert!(writer.finish().is_err());
+        assert_eq!(storage.open_uploads(), 0);
     }
 
     #[test]

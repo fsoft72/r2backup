@@ -27,6 +27,14 @@ pub struct JobLock {
     _file: File,
 }
 
+impl Drop for JobLock {
+    /// Unlocks explicitly: closing alone waits for every copy of the descriptor.
+    fn drop(&mut self) {
+        // Closing the file releases the lock anyway, only later.
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
 /// Creates the state directory, private to the owner.
 fn _create_dir(state_dir: &Path) -> anyhow::Result<()> {
     DirBuilder::new()
@@ -123,6 +131,16 @@ mod tests {
         assert!(lock_job(&state, "web").is_ok());
         let mode = fs::metadata(&state).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn drop_releases_even_if_the_descriptor_is_shared() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_job(dir.path(), "web").unwrap();
+        // A child being spawned holds a copy of the descriptor for a moment.
+        let _copy = first._file.try_clone().unwrap();
+        drop(first);
+        assert!(lock_job(dir.path(), "web").is_ok());
     }
 
     #[test]

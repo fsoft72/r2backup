@@ -10,3 +10,4 @@
 - Added fixed size part writer.
 - Added GNU tar wrapper.
 - Added job lock and last full backup state.
+- Added full and differential backup.
