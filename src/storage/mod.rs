@@ -5,6 +5,7 @@ use std::io::Read;
 use chrono::{DateTime, Utc};
 
 pub mod memory;
+pub mod r2;
 
 pub use memory::MemoryStorage;
 
