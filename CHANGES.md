@@ -12,3 +12,4 @@
 - Added job lock and last full backup state.
 - Added full and differential backup.
 - Added restore and archive content listing.
+- Added backup listing and pruning; manifests must match their location.

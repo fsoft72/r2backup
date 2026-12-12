@@ -87,6 +87,10 @@ pub fn fetch(storage: &dyn Storage, id: &str) -> anyhow::Result<Option<Manifest>
     if manifest.format_version > FORMAT_VERSION {
         bail!("manifest of {id} was written by a newer r2backup");
     }
+    // Prune and restore act on these fields: they must match where it was found.
+    if manifest.id != id || manifest.archive_key != archive_key(id) {
+        bail!("manifest of {id} describes another backup");
+    }
     Ok(Some(manifest))
 }
 
@@ -110,7 +114,7 @@ mod tests {
             finished_at: at,
             paths: vec!["/etc".into()],
             excludes: vec![],
-            archive_key: "k".into(),
+            archive_key: archive_key(&backup_id("web", at, BackupType::Delta)),
             encrypted_size: 1,
             uncompressed_size: 2,
             sha256: "00".into(),
@@ -136,6 +140,23 @@ mod tests {
         let json = serde_json::to_string(&sample()).unwrap();
         assert!(json.contains("\"type\":\"delta\""), "{json}");
         assert_eq!(serde_json::from_str::<Manifest>(&json).unwrap(), sample());
+    }
+
+    #[test]
+    fn fetch_rejects_a_manifest_pointing_elsewhere() {
+        let storage = MemoryStorage::default();
+        for change in [
+            |m: &mut Manifest| m.id = "web/other-full".into(),
+            |m: &mut Manifest| m.archive_key = "db/other/archive".into(),
+        ] {
+            let mut manifest = sample();
+            let id = manifest.id.clone();
+            change(&mut manifest);
+            storage
+                .put(&manifest_key(&id), serde_json::to_vec(&manifest).unwrap())
+                .unwrap();
+            assert!(fetch(&storage, &id).is_err());
+        }
     }
 
     #[test]
