@@ -1,0 +1,19 @@
+# r2backup configuration, by default /etc/r2backup/config.toml
+# If it holds the credentials, it must be readable by its owner only (chmod 600).
+
+# Cloudflare account id; alternatively set `endpoint` to a full URL.
+account_id = "your-account-id"
+bucket = "backups"
+
+# Public keys from `r2backup keygen`. Keep the secret keys off this server.
+recipients = ["age1replace-with-your-public-key"]
+
+# Alternatively use the variables R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY.
+access_key_id = "your-access-key-id"
+secret_access_key = "your-secret-access-key"
+
+# Locks and tar snapshot files.
+# state_dir = "/var/lib/r2backup"
+
+# Upload part size; 10000 parts is the limit, so 64 allows 625 GiB.
+# part_size_mib = 64

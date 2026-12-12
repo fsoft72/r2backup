@@ -149,6 +149,11 @@ mod tests {
     }
 
     #[test]
+    fn example_config_is_valid() {
+        assert!(load_str(include_str!("../config.example.toml"), 0o600).is_ok());
+    }
+
+    #[test]
     fn environment_overrides_credentials() {
         let mut cfg = load_str(&format!("{BASE}access_key_id = \"file\"\n"), 0o600).unwrap();
         _apply_env(&mut cfg, |name| {

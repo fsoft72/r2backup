@@ -14,3 +14,4 @@
 - Added restore and archive content listing.
 - Added backup listing and pruning; manifests must match their location.
 - Added R2 storage adapter.
+- Wired all commands, added README and example configuration.
