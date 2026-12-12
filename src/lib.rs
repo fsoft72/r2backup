@@ -6,3 +6,4 @@ pub mod crypto;
 pub mod manifest;
 pub mod part_writer;
 pub mod storage;
+pub mod tar;
