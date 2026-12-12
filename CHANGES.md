@@ -7,3 +7,4 @@
 - Added project scaffold and tar-like command line parsing.
 - Added configuration loading and age key handling.
 - Added manifest format and storage interface with an in memory implementation.
+- Added fixed size part writer.
