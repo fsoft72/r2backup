@@ -9,3 +9,4 @@
 - Added manifest format and storage interface with an in memory implementation.
 - Added fixed size part writer.
 - Added GNU tar wrapper.
+- Added job lock and last full backup state.
