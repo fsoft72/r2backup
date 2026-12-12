@@ -9,7 +9,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
 use common::Env;
-use r2backup::manifest::manifest_key;
+use r2backup::manifest::{BackupType, manifest_key};
 use r2backup::restore::{run_list_files, run_restore};
 use r2backup::storage::Storage;
 
@@ -92,14 +92,12 @@ fn delta_applies_changes() {
     env.write("keep", b"same");
     env.write("change", b"before");
     env.write("remove", b"gone soon");
-    env.write("old/inner", b"moved");
     let full = env.backup(false, 1).unwrap().manifest.id;
     let original = snapshot(env.src.path());
 
     env.write("change", b"after, longer");
     env.write("added", b"new");
     fs::remove_file(env.src.path().join("remove")).unwrap();
-    fs::rename(env.src.path().join("old"), env.src.path().join("new")).unwrap();
     let delta = env.backup(true, 2).unwrap().manifest.id;
 
     let target = restore(&env, &delta);
@@ -205,4 +203,75 @@ fn state_dir_not_in_archive() {
     run_list_files(&env.storage, &id, &env.identity, &mut out).unwrap();
     let listing = String::from_utf8(out).unwrap();
     assert!(!listing.contains("state"), "{listing}");
+}
+
+/// Renames a directory or file inside the source tree.
+fn rename(env: &Env, from: &str, to: &str) {
+    fs::rename(env.src.path().join(from), env.src.path().join(to)).unwrap();
+}
+
+/// A delta request after renames must give a backup that restores the tree.
+fn assert_renames_restore(env: &Env) {
+    let report = env.backup(true, 2).unwrap();
+    let target = restore(env, &report.manifest.id);
+    assert_same_tree(env.src.path(), &env.restored(target.path()));
+    assert_eq!(report.manifest.backup_type, BackupType::Full);
+    assert!(
+        report.warnings[0].contains("renamed"),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(env.storage.open_uploads(), 0);
+    assert_eq!(env.storage.list("").unwrap().len(), 4);
+    let next = env.backup(true, 3).unwrap().manifest;
+    assert_eq!(next.parent_id, Some(report.manifest.id));
+}
+
+#[test]
+fn swapped_directories_can_be_restored() {
+    let env = Env::new();
+    env.write("a/f", b"in a");
+    env.write("b/g", b"in b");
+    env.backup(false, 1).unwrap();
+    rename(&env, "a", "t");
+    rename(&env, "b", "a");
+    rename(&env, "t", "b");
+    assert_renames_restore(&env);
+}
+
+#[test]
+fn chained_renames_can_be_restored() {
+    let env = Env::new();
+    env.write("a/b/x", b"x");
+    env.write("a/b/c/y", b"y");
+    env.write("z/keep", b"k");
+    env.backup(false, 1).unwrap();
+    rename(&env, "a/b", "z/b2");
+    rename(&env, "z/b2/c", "c3");
+    assert_renames_restore(&env);
+}
+
+#[test]
+fn excludes_do_not_reach_elsewhere_in_the_tree() {
+    let mut env = Env::new();
+    let root = env.src.path().canonicalize().unwrap();
+    let relative = root.to_str().unwrap().trim_start_matches('/').to_string();
+    env.config.state_dir = env.src.path().join("state");
+    env.write(&format!("chroot/{relative}/state/important"), b"1");
+    env.write("cache/dropped", b"1");
+    env.write(&format!("other/{relative}/cache/kept"), b"1");
+    env.write("logs/dropped.log", b"1");
+    let excludes = [format!("/{relative}/cache"), "*.log".to_string()];
+    let paths = [env.src.path().to_path_buf()];
+    let id = env
+        .backup_with(false, 1, &paths, &excludes, false)
+        .unwrap()
+        .manifest
+        .id;
+    let mut out = Vec::new();
+    run_list_files(&env.storage, &id, &env.identity, &mut out).unwrap();
+    let listing = String::from_utf8(out).unwrap();
+    assert!(listing.contains("/state/important"), "{listing}");
+    assert!(listing.contains("/cache/kept"), "{listing}");
+    assert!(!listing.contains("dropped"), "{listing}");
 }

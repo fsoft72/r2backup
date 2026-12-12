@@ -1,12 +1,17 @@
 //! GNU tar child process.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, bail};
+
+/// Messages of an incremental dump that report no problem.
+const NOTICES: [&str; 2] = [": Directory is new", ": Directory has been renamed"];
+/// Marks a directory that tar recorded as renamed.
+const RENAMED: &str = ": Directory has been renamed from ";
 
 /// Number of stderr lines kept for warnings and error messages.
 const KEPT_LINES: usize = 100;
@@ -17,8 +22,10 @@ pub struct CreateSpec<'a> {
     pub snapshot: &'a Path,
     /// Paths relative to `/`, as returned by `relative_paths`.
     pub paths: &'a [String],
-    /// Exclude patterns; a leading `/` is ignored.
+    /// Exclude patterns; a leading `/` anchors one at the root.
     pub excludes: &'a [String],
+    /// Directory left out of the archive, taken literally.
+    pub skip: Option<&'a str>,
     /// Print file names to stderr.
     pub verbose: bool,
 }
@@ -32,6 +39,22 @@ pub enum TarStatus {
     Warnings(Vec<String>),
     /// Any other status, or killed by a signal.
     Failed(Vec<String>),
+}
+
+/// How a tar run ended.
+#[derive(Debug)]
+pub struct TarExit {
+    pub status: TarStatus,
+    /// A directory was recorded as renamed since the snapshot.
+    pub renamed: bool,
+}
+
+/// What was read from the stderr of tar.
+#[derive(Debug, Default)]
+struct Stderr {
+    /// Last messages of tar itself, without names listed by `--verbose`.
+    messages: Vec<String>,
+    renamed: bool,
 }
 
 /// Maps an exit code to a status.
@@ -78,7 +101,7 @@ pub fn relative_paths(paths: &[PathBuf]) -> anyhow::Result<Vec<String>> {
 /// A running tar; it is killed if dropped before `wait`.
 pub struct TarProcess {
     child: Child,
-    stderr: Option<JoinHandle<Vec<String>>>,
+    stderr: Option<JoinHandle<Stderr>>,
 }
 
 impl TarProcess {
@@ -88,9 +111,24 @@ impl TarProcess {
         command
             .args(["--create", "--file=-"])
             .arg(_option("--listed-incremental=", spec.snapshot))
-            .args(["--no-check-device", "--acls", "--xattrs", "--numeric-owner"]);
+            .args(["--no-check-device", "--acls", "--xattrs", "--numeric-owner"])
+            // Always report renames: a delta holding one is not reliable.
+            .arg("--warning=rename-directory");
+        // Matching switches apply to what follows them. Never pass `--wildcards`:
+        // GNU tar 1.35 then stops recording deletions in incremental dumps.
         for pattern in spec.excludes {
-            command.arg(format!("--exclude={}", pattern.trim_start_matches('/')));
+            if pattern.starts_with('/') {
+                command.arg("--anchored");
+                _exclude_anchored(&mut command, pattern);
+                command.arg("--no-anchored");
+            } else {
+                command.arg(format!("--exclude={pattern}"));
+            }
+        }
+        // Last, so that its switches do not reach the patterns above.
+        if let Some(directory) = spec.skip {
+            command.args(["--anchored", "--no-wildcards"]);
+            _exclude_anchored(&mut command, directory);
         }
         if spec.verbose {
             command.arg("--verbose");
@@ -159,13 +197,16 @@ impl TarProcess {
     }
 
     /// Waits for tar to end. Take and drop the pipes first.
-    pub fn wait(mut self) -> anyhow::Result<TarStatus> {
+    pub fn wait(mut self) -> anyhow::Result<TarExit> {
         let status = self.child.wait().context("cannot wait for tar")?;
-        let lines = match self.stderr.take() {
+        let seen = match self.stderr.take() {
             Some(handle) => handle.join().unwrap_or_default(),
-            None => Vec::new(),
+            None => Stderr::default(),
         };
-        Ok(classify(status.code(), lines))
+        Ok(TarExit {
+            status: classify(status.code(), seen.messages),
+            renamed: seen.renamed,
+        })
     }
 
     /// Stops tar.
@@ -192,9 +233,17 @@ fn _option(prefix: &str, path: &Path) -> std::ffi::OsString {
     arg
 }
 
-/// Reads stderr to the end, keeping the last lines.
-fn _drain(pipe: ChildStderr, echo: bool) -> Vec<String> {
+/// Excludes a path from the root; member names start with `./` when `/` is archived.
+fn _exclude_anchored(command: &mut Command, path: &str) {
+    let relative = path.trim_start_matches('/');
+    command.arg(format!("--exclude={relative}"));
+    command.arg(format!("--exclude=./{relative}"));
+}
+
+/// Reads stderr to the end, keeping the last messages of tar.
+fn _drain(pipe: impl Read, echo: bool) -> Stderr {
     let mut kept = VecDeque::new();
+    let mut renamed = false;
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
     while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
@@ -203,12 +252,23 @@ fn _drain(pipe: ChildStderr, echo: bool) -> Vec<String> {
         if echo {
             eprintln!("{text}");
         }
+        // Other lines are file names printed by `--verbose`.
+        if !text.starts_with("tar:") {
+            continue;
+        }
+        renamed |= text.contains(RENAMED);
+        if NOTICES.iter().any(|notice| text.contains(notice)) {
+            continue;
+        }
         if kept.len() == KEPT_LINES {
             kept.pop_front();
         }
         kept.push_back(text);
     }
-    kept.into()
+    Stderr {
+        messages: kept.into(),
+        renamed,
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +298,20 @@ mod tests {
     }
 
     #[test]
+    fn drain_keeps_tar_messages_among_file_names() {
+        let mut text =
+            String::from("tar: a: Directory is new\ntar: b: file changed as we read it\n");
+        for n in 0..400 {
+            text.push_str(&format!("dir/file{n}\n"));
+        }
+        let seen = _drain(text.as_bytes(), false);
+        assert_eq!(seen.messages, vec!["tar: b: file changed as we read it"]);
+        assert!(!seen.renamed);
+        let seen = _drain(&b"tar: c: Directory has been renamed from 'd'\n"[..], false);
+        assert!(seen.renamed);
+    }
+
+    #[test]
     fn version_is_gnu() {
         assert!(version().unwrap().contains("GNU tar"));
     }
@@ -253,6 +327,7 @@ mod tests {
             snapshot: &state.path().join("s.snar"),
             paths: &paths,
             excludes: &[],
+            skip: None,
             verbose: false,
         })
         .unwrap();
@@ -261,8 +336,8 @@ mod tests {
         let mut to = extract.stdin().unwrap();
         std::io::copy(&mut from, &mut to).unwrap();
         drop(to);
-        assert!(matches!(create.wait().unwrap(), TarStatus::Ok));
-        assert!(matches!(extract.wait().unwrap(), TarStatus::Ok));
+        assert!(matches!(create.wait().unwrap().status, TarStatus::Ok));
+        assert!(matches!(extract.wait().unwrap().status, TarStatus::Ok));
         let restored = out.path().join(&paths[0]).join("a b");
         assert_eq!(fs::read_to_string(restored).unwrap(), "hello");
     }

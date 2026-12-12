@@ -4,6 +4,9 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -20,6 +23,10 @@ use crate::tar::{self, CreateSpec, TarProcess, TarStatus};
 const ZSTD_LEVEL: i32 = 3;
 /// Bytes moved from tar to the compressor at a time.
 const CHUNK_SIZE: usize = 128 * 1024;
+/// Chunks read from tar ahead of the compressor.
+const CHUNKS_AHEAD: usize = 4;
+/// How often the cancel flag is checked while tar is silent.
+const CANCEL_POLL: Duration = Duration::from_millis(200);
 
 /// What to back up.
 pub struct BackupRequest<'a> {
@@ -46,7 +53,7 @@ pub struct BackupReport {
 struct Streamed {
     uploaded: Uploaded,
     uncompressed_size: u64,
-    /// tar messages, when some files changed while being read.
+    /// Warnings, not empty when some files changed while being read.
     changed: Vec<String>,
 }
 
@@ -74,43 +81,61 @@ pub fn run_backup(
             Err(reason) => warnings.push(format!("making a full backup: {reason}")),
         }
     }
-    let kind = if parent.is_some() {
-        BackupType::Delta
-    } else {
-        BackupType::Full
-    };
-    let id = manifest::backup_id(req.job, req.now, kind);
-    if manifest::fetch(storage, &id)?.is_some() {
-        bail!("backup {id} already exists");
-    }
-
     // tar works on a private snapshot file, discarded unless this is a full.
     let work = tempfile::tempdir_in(&config.state_dir)
         .with_context(|| format!("cannot write in {}", config.state_dir.display()))?;
     let snapshot = work.path().join("snapshot");
-    if let Some((_, full_snapshot)) = &parent {
-        fs::copy(full_snapshot, &snapshot).context("cannot copy the full snapshot")?;
-    }
-
     // The state directory changes while tar runs: never archive it.
-    let mut excludes = req.excludes.to_vec();
-    excludes.push(_utf8(&config.state_dir.canonicalize()?)?);
-    let spec = CreateSpec {
-        snapshot: &snapshot,
-        paths: &paths,
-        excludes: &excludes,
-        verbose: req.verbose,
-    };
+    let state_dir = config
+        .state_dir
+        .canonicalize()
+        .with_context(|| format!("cannot resolve {}", config.state_dir.display()))?;
+    let skip = _utf8(&state_dir)?;
 
-    let archive_key = manifest::archive_key(&id);
-    let streamed = _stream(
-        storage,
-        config,
-        &archive_key,
-        &spec,
-        &recipients,
-        req.cancel,
-    )?;
+    let (kind, id, archive_key, streamed) = loop {
+        let kind = if parent.is_some() {
+            BackupType::Delta
+        } else {
+            BackupType::Full
+        };
+        let id = manifest::backup_id(req.job, req.now, kind);
+        if manifest::fetch(storage, &id)?.is_some() {
+            bail!("backup {id} already exists");
+        }
+        match &parent {
+            Some((_, full_snapshot)) => {
+                fs::copy(full_snapshot, &snapshot).context("cannot copy the full snapshot")?;
+            }
+            // A second attempt must not start from what the first one wrote.
+            None if snapshot.exists() => fs::remove_file(&snapshot)?,
+            None => {}
+        }
+        let spec = CreateSpec {
+            snapshot: &snapshot,
+            paths: &paths,
+            excludes: req.excludes,
+            skip: Some(&skip),
+            verbose: req.verbose,
+        };
+        let archive_key = manifest::archive_key(&id);
+        let streamed = _stream(
+            storage,
+            config,
+            &archive_key,
+            &spec,
+            &recipients,
+            req.cancel,
+            parent.is_some(),
+        )?;
+        match streamed {
+            Some(streamed) => break (kind, id, archive_key, streamed),
+            // GNU tar cannot always restore renamed directories from a delta.
+            None => {
+                warnings.push("making a full backup: a directory was renamed".to_string());
+                parent = None;
+            }
+        }
+    };
 
     let mut recorded = warnings.clone();
     if !streamed.changed.is_empty() {
@@ -207,6 +232,9 @@ fn _utf8(path: &Path) -> anyhow::Result<String> {
 }
 
 /// Runs tar, compresses, encrypts and uploads; aborts the upload on failure.
+///
+/// Returns `None`, with nothing stored, when `reject_renames` is set and tar
+/// found a renamed directory.
 fn _stream(
     storage: &dyn Storage,
     config: &Config,
@@ -214,34 +242,32 @@ fn _stream(
     spec: &CreateSpec,
     recipients: &[PublicKey],
     cancel: &AtomicBool,
-) -> anyhow::Result<Streamed> {
+    reject_renames: bool,
+) -> anyhow::Result<Option<Streamed>> {
     let mut tar = TarProcess::create(spec)?;
-    let mut source = tar.stdout().context("tar has no stdout")?;
+    let source = tar.stdout().context("tar has no stdout")?;
     let mut writer = PartWriter::new(storage.start_upload(key)?, config.part_size);
 
-    let outcome = _encode(&mut source, &mut writer, recipients, cancel).and_then(|size| {
-        drop(source);
-        match tar.wait()? {
-            TarStatus::Ok => Ok((size, Vec::new())),
-            TarStatus::Warnings(lines) => Ok((size, _messages(lines))),
-            TarStatus::Failed(lines) => {
-                bail!("tar failed:\n{}", _messages(lines).join("\n"))
-            }
-        }
-    });
-    let checked = outcome.and_then(|done| {
+    // On an error here `tar` is dropped, which kills it.
+    let outcome = _encode(source, &mut writer, recipients, cancel).and_then(|size| {
+        let exit = tar.wait()?;
+        let changed = _changes(exit.status)?;
         _check(cancel)?;
-        Ok(done)
+        Ok((size, changed, exit.renamed))
     });
-    match checked {
-        Ok((uncompressed_size, changed)) => {
+    match outcome {
+        Ok((_, _, true)) if reject_renames => {
+            writer.abort()?;
+            Ok(None)
+        }
+        Ok((uncompressed_size, changed, _)) => {
             let (upload, uploaded) = writer.finish()?;
             upload.complete()?;
-            Ok(Streamed {
+            Ok(Some(Streamed {
                 uploaded,
                 uncompressed_size,
                 changed,
-            })
+            }))
         }
         Err(e) => match writer.abort() {
             Ok(()) => Err(e),
@@ -250,12 +276,16 @@ fn _stream(
     }
 }
 
-/// Keeps the lines written by tar itself, dropping verbose file names.
-fn _messages(lines: Vec<String>) -> Vec<String> {
-    lines
-        .into_iter()
-        .filter(|l| l.starts_with("tar:"))
-        .collect()
+/// Turns the tar status into warnings, or an error when it failed.
+fn _changes(status: TarStatus) -> anyhow::Result<Vec<String>> {
+    match status {
+        TarStatus::Ok => Ok(Vec::new()),
+        TarStatus::Warnings(lines) if lines.is_empty() => {
+            Ok(vec!["files changed while being read".to_string()])
+        }
+        TarStatus::Warnings(lines) => Ok(lines),
+        TarStatus::Failed(lines) => bail!("tar failed:\n{}", lines.join("\n")),
+    }
 }
 
 /// Fails when the run was interrupted.
@@ -267,8 +297,11 @@ fn _check(cancel: &AtomicBool) -> anyhow::Result<()> {
 }
 
 /// Copies the source through zstd and age, returning the uncompressed size.
+///
+/// The source is read on another thread, so that `cancel` is seen even while
+/// it produces nothing.
 fn _encode(
-    source: &mut dyn Read,
+    mut source: impl Read + Send + 'static,
     sink: &mut dyn Write,
     recipients: &[PublicKey],
     cancel: &AtomicBool,
@@ -278,16 +311,36 @@ fn _encode(
             .map_err(|e| anyhow!("cannot encrypt: {e}"))?;
     let encrypted = encryptor.wrap_output(sink)?;
     let mut compressor = zstd::Encoder::new(encrypted, ZSTD_LEVEL)?;
-    let mut buffer = vec![0; CHUNK_SIZE];
+
+    let (sender, chunks) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(CHUNKS_AHEAD);
+    // Not joined: it ends at end of input, or once the receiver is gone.
+    thread::spawn(move || {
+        loop {
+            let mut buffer = vec![0; CHUNK_SIZE];
+            let chunk = source.read(&mut buffer).map(|count| {
+                buffer.truncate(count);
+                buffer
+            });
+            let last = chunk.as_ref().map_or(true, Vec::is_empty);
+            if sender.send(chunk).is_err() || last {
+                break;
+            }
+        }
+    });
+
     let mut total = 0;
     loop {
         _check(cancel)?;
-        let count = source.read(&mut buffer).context("cannot read from tar")?;
-        if count == 0 {
+        let chunk = match chunks.recv_timeout(CANCEL_POLL) {
+            Ok(chunk) => chunk.context("cannot read from tar")?,
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => bail!("reading from tar stopped"),
+        };
+        if chunk.is_empty() {
             break;
         }
-        compressor.write_all(&buffer[..count])?;
-        total += count as u64;
+        compressor.write_all(&chunk)?;
+        total += chunk.len() as u64;
     }
     compressor.finish()?.finish()?;
     Ok(total)
@@ -321,4 +374,46 @@ fn _save_state(
         recipients: manifest.recipients.clone(),
     };
     state::save_full(&config.state_dir, req.job, &full, snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn exit_status_one_always_warns() {
+        let notes = _changes(TarStatus::Warnings(Vec::new())).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(_changes(TarStatus::Ok).unwrap().is_empty());
+        assert!(_changes(TarStatus::Failed(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn cancel_while_the_source_is_silent() {
+        // A pipe nobody writes to, like tar while it scans a large tree.
+        let mut child = Command::new("sleep")
+            .arg("20")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let source = child.stdout.take().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let setter = cancel.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            setter.store(true, Ordering::Relaxed);
+        });
+        let recipients = parse_recipients(&[crate::crypto::generate_identity().1]).unwrap();
+        let started = Instant::now();
+        let result = _encode(source, &mut std::io::sink(), &recipients, &cancel);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(format!("{:#}", result.unwrap_err()).contains("interrupted"));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
 }

@@ -62,13 +62,15 @@ r2backup prune web --keep-full 4
 
 - A job name identifies one set of backups. Servers sharing a bucket must use
   different job names.
-- `--exclude PATTERN` is a tar exclude pattern, repeatable. A leading `/` is
-  ignored.
+- `--exclude PATTERN` is a tar exclude pattern, repeatable. With a leading `/`
+  it matches from the root only (`/var/www/cache`); without, it matches at any
+  depth (`*.log`).
 - Symbolic links given as a path to back up are resolved; links inside the tree
   are stored as links.
 - A delta becomes a full backup, with a warning, when there is no previous full
   on this machine, it is no longer in the bucket, or the paths, excludes or
-  recipients changed.
+  recipients changed, or a directory was renamed (GNU tar cannot always
+  restore renames from a delta).
 
 ## Cron
 

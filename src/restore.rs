@@ -177,7 +177,7 @@ fn _feed(
 
 /// Waits for tar and turns its status into warnings or an error.
 fn _finish(tar: TarProcess) -> anyhow::Result<Vec<String>> {
-    match tar.wait()? {
+    match tar.wait()?.status {
         TarStatus::Ok => Ok(Vec::new()),
         TarStatus::Warnings(lines) => Ok(lines),
         TarStatus::Failed(lines) => bail!("tar failed:\n{}", lines.join("\n")),

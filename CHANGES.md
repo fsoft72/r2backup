@@ -15,3 +15,4 @@
 - Added backup listing and pruning; manifests must match their location.
 - Added R2 storage adapter.
 - Wired all commands, added README and example configuration.
+- Fixed: renamed directories force a full backup, root excludes are anchored, changed file warnings are never lost, signals act while tar is silent.
