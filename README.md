@@ -10,15 +10,25 @@ Cloudflare R2. The archive is never written whole to the local disk.
 
 ## Install
 
-Requirements: Linux, GNU tar, and Rust 1.94.1 or newer to build.
+Requirements on the server: Linux and GNU tar.
+
+Each [release](https://github.com/fsoft72/r2backup/releases) has a statically
+linked x86_64 binary and its checksum. Download both, then:
+
+```sh
+sha256sum -c SHA256SUMS
+sudo install -m 755 r2backup-*-x86_64-unknown-linux-musl /usr/local/bin/r2backup
+```
+
+To build from source instead, with Rust 1.94.1 or newer:
 
 ```sh
 cargo build --release
 sudo install -m 755 target/release/r2backup /usr/local/bin/
 ```
 
-The binary depends on the C library of the build machine: build on the same
-distribution as the server, or on an older one.
+A binary built this way depends on the C library of the build machine: build on
+the same distribution as the server, or on an older one.
 
 ## Set up
 
@@ -128,6 +138,17 @@ The `parent_id` field of the delta's `manifest.json` names its full.
 - One backup can be at most 10000 parts: 625 GiB with the default 64 MiB parts.
 - tar memory use and the snapshot file grow with the number of files.
 - An interrupted upload is not resumed: the next run starts over.
+
+## Release
+
+```sh
+./scripts/release.sh 1.2.3
+```
+
+The version must be greater than the one in `Cargo.toml`. The script runs the
+tests on a clean `master`, updates the version, commits, tags and pushes. The
+tag starts the workflow that tests, builds the MUSL binary and publishes the
+release with `SHA256SUMS`.
 
 ## Development
 

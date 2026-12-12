@@ -16,3 +16,4 @@
 - Added R2 storage adapter.
 - Wired all commands, added README and example configuration.
 - Fixed: renamed directories force a full backup, root excludes are anchored, changed file warnings are never lost, signals act while tar is silent.
+- Added GitHub release workflow (static MUSL binary with SHA256SUMS) and `scripts/release.sh`.
