@@ -13,11 +13,12 @@ Cloudflare R2. The archive is never written whole to the local disk.
 Requirements on the server: Linux and GNU tar.
 
 Each [release](https://github.com/fsoft72/r2backup/releases) has a statically
-linked x86_64 binary and its checksum. Download both, then:
+linked binary for x86_64 and one for arm64 (`aarch64`), with their checksums.
+Download the binary for your server and `SHA256SUMS`, then:
 
 ```sh
-sha256sum -c SHA256SUMS
-sudo install -m 755 r2backup-*-x86_64-unknown-linux-musl /usr/local/bin/r2backup
+sha256sum -c --ignore-missing SHA256SUMS
+sudo install -m 755 r2backup-*-"$(uname -m)"-unknown-linux-musl /usr/local/bin/r2backup
 ```
 
 To build from source instead, with Rust 1.94.1 or newer:
@@ -147,8 +148,9 @@ The `parent_id` field of the delta's `manifest.json` names its full.
 
 The version must be greater than the one in `Cargo.toml`. The script runs the
 tests on a clean `master`, updates the version, commits, tags and pushes. The
-tag starts the workflow that tests, builds the MUSL binary and publishes the
-release with `SHA256SUMS`.
+tag starts the workflow that tests and builds the MUSL binaries for x86_64 and
+arm64, then publishes the release with `SHA256SUMS`. Running the workflow by
+hand tests and builds without publishing.
 
 ## Development
 

@@ -17,3 +17,7 @@
 - Wired all commands, added README and example configuration.
 - Fixed: renamed directories force a full backup, root excludes are anchored, changed file warnings are never lost, signals act while tar is silent.
 - Added GitHub release workflow (static MUSL binary with SHA256SUMS) and `scripts/release.sh`.
+
+## 2026-12-14
+
+- Release workflow also tests and builds a static arm64 (`aarch64-unknown-linux-musl`) binary on a native runner; it can be run by hand without publishing.

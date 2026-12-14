@@ -1,24 +1,33 @@
-# Builds a static Linux binary and publishes it when a version tag is pushed.
+# Builds static Linux binaries and publishes them when a version tag is pushed.
+# A manual run only tests and builds: nothing is published.
 name: release
 
 on:
   push:
     tags:
       - "[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
 
 permissions:
-  contents: write
-
-env:
-  TARGET: x86_64-unknown-linux-musl
+  contents: read
 
 jobs:
-  release:
-    runs-on: ubuntu-24.04
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Check that the tag matches Cargo.toml
+        if: github.ref_type == 'tag'
         run: |
           version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
           if [ "$version" != "$GITHUB_REF_NAME" ]; then
@@ -45,6 +54,27 @@ jobs:
           file "$binary" | grep -Eq 'static(-pie|ally) linked'
           mkdir dist
           cp "$binary" "dist/r2backup-$GITHUB_REF_NAME-$TARGET"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksum
+        run: |
           cd dist
           sha256sum r2backup-* > SHA256SUMS
           cat SHA256SUMS
@@ -52,6 +82,7 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* \
             --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
