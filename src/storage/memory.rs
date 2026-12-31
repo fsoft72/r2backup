@@ -21,6 +21,7 @@ struct State {
     objects: BTreeMap<String, Object>,
     open_uploads: usize,
     fail_after: Option<usize>,
+    fail_aborts: bool,
 }
 
 /// Storage that keeps everything in memory.
@@ -38,6 +39,11 @@ impl MemoryStorage {
     /// Makes every upload fail once it has sent `parts` parts.
     pub fn fail_after_parts(&self, parts: usize) {
         self._state().fail_after = Some(parts);
+    }
+
+    /// Makes every abort fail, as R2 does when the bucket has a lock.
+    pub fn fail_aborts(&self) {
+        self._state().fail_aborts = true;
     }
 
     /// Sizes of the parts of an object.
@@ -154,7 +160,11 @@ impl Upload for MemoryUpload<'_> {
     }
 
     fn abort(self: Box<Self>) -> anyhow::Result<()> {
-        self.storage._state().open_uploads -= 1;
+        let mut state = self.storage._state();
+        if state.fail_aborts {
+            bail!("simulated abort failure");
+        }
+        state.open_uploads -= 1;
         Ok(())
     }
 }

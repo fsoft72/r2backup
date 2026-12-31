@@ -189,7 +189,10 @@ impl R2Upload<'_> {
     }
 
     /// Cancels the parts in flight and discards the upload on R2.
+    ///
+    /// Tried only once: a refused abort is not repeated on drop.
     fn _abort(&mut self) -> anyhow::Result<()> {
+        self.finished = true;
         self.storage.runtime.block_on(self.tasks.shutdown());
         let request = self
             .storage
@@ -202,7 +205,6 @@ impl R2Upload<'_> {
             .runtime
             .block_on(request.send())
             .map_err(|e| _error("upload abort", &self.key, e))?;
-        self.finished = true;
         Ok(())
     }
 }

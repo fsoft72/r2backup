@@ -156,6 +156,33 @@ fn cancel_aborts() {
     assert_eq!(env.storage.open_uploads(), 0);
 }
 
+/// A bucket lock makes R2 refuse to abort an upload.
+#[test]
+fn renamed_directory_forces_full_when_abort_is_refused() {
+    let env = Env::new();
+    env.write("old/file", b"1");
+    env.backup(false, 1).unwrap();
+    fs::rename(env.src.path().join("old"), env.src.path().join("new")).unwrap();
+    env.storage.fail_aborts();
+
+    let report = env.backup(true, 2).unwrap();
+    assert_eq!(report.manifest.backup_type, BackupType::Full);
+    assert_eq!(report.manifest.parent_id, None);
+    let warnings = report.warnings.join("\n");
+    assert!(warnings.contains("directory was renamed"), "{warnings}");
+    assert!(warnings.contains("simulated abort failure"), "{warnings}");
+    // Only the two fulls are stored: nothing of the discarded delta.
+    let stored = env.storage.list("").unwrap();
+    assert_eq!(stored.len(), 4);
+    assert!(stored.iter().all(|o| !o.key.contains("-delta")));
+
+    // The new full is the base of the next delta.
+    env.write("new/file", b"22");
+    let next = env.backup(true, 3).unwrap().manifest;
+    assert_eq!(next.backup_type, BackupType::Delta);
+    assert_eq!(next.parent_id, Some(report.manifest.id));
+}
+
 #[test]
 fn same_id_is_refused() {
     let env = Env::new();

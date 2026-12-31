@@ -57,6 +57,16 @@ struct Streamed {
     changed: Vec<String>,
 }
 
+/// How streaming the archive ended.
+enum Outcome {
+    Stored(Streamed),
+    /// Discarded because tar found a renamed directory.
+    Renamed {
+        /// Why the upload could not be aborted, if it could not.
+        abort_error: Option<anyhow::Error>,
+    },
+}
+
 /// Streams the requested paths to storage and records the manifest.
 pub fn run_backup(
     storage: &dyn Storage,
@@ -128,10 +138,15 @@ pub fn run_backup(
             parent.is_some(),
         )?;
         match streamed {
-            Some(streamed) => break (kind, id, archive_key, streamed),
+            Outcome::Stored(streamed) => break (kind, id, archive_key, streamed),
             // GNU tar cannot always restore renamed directories from a delta.
-            None => {
+            Outcome::Renamed { abort_error } => {
                 warnings.push("making a full backup: a directory was renamed".to_string());
+                // A bucket lock refuses aborts. The incomplete upload is not
+                // an object, so it must not prevent the full backup.
+                if let Some(e) = abort_error {
+                    warnings.push(format!("discarded delta upload not aborted: {e:#}"));
+                }
                 parent = None;
             }
         }
@@ -233,8 +248,8 @@ fn _utf8(path: &Path) -> anyhow::Result<String> {
 
 /// Runs tar, compresses, encrypts and uploads; aborts the upload on failure.
 ///
-/// Returns `None`, with nothing stored, when `reject_renames` is set and tar
-/// found a renamed directory.
+/// Returns `Outcome::Renamed`, with no object stored, when `reject_renames` is
+/// set and tar found a renamed directory.
 fn _stream(
     storage: &dyn Storage,
     config: &Config,
@@ -243,7 +258,7 @@ fn _stream(
     recipients: &[PublicKey],
     cancel: &AtomicBool,
     reject_renames: bool,
-) -> anyhow::Result<Option<Streamed>> {
+) -> anyhow::Result<Outcome> {
     let mut tar = TarProcess::create(spec)?;
     let source = tar.stdout().context("tar has no stdout")?;
     let mut writer = PartWriter::new(storage.start_upload(key)?, config.part_size);
@@ -256,14 +271,13 @@ fn _stream(
         Ok((size, changed, exit.renamed))
     });
     match outcome {
-        Ok((_, _, true)) if reject_renames => {
-            writer.abort()?;
-            Ok(None)
-        }
+        Ok((_, _, true)) if reject_renames => Ok(Outcome::Renamed {
+            abort_error: writer.abort().err(),
+        }),
         Ok((uncompressed_size, changed, _)) => {
             let (upload, uploaded) = writer.finish()?;
             upload.complete()?;
-            Ok(Some(Streamed {
+            Ok(Outcome::Stored(Streamed {
                 uploaded,
                 uncompressed_size,
                 changed,

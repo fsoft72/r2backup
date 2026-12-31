@@ -21,3 +21,7 @@
 ## 2026-12-14
 
 - Release workflow also tests and builds a static arm64 (`aarch64-unknown-linux-musl`) binary on a native runner; it can be run by hand without publishing.
+
+## 2026-12-31
+
+- Fixed: a delta that finds a renamed directory becomes a full backup even when R2 refuses to abort the upload, as it does with a bucket lock; the refusal is now a warning.
