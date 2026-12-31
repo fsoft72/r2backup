@@ -275,6 +275,7 @@ fn _drain(pipe: impl Read, echo: bool) -> Stderr {
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
 
     #[test]
     fn classify_codes() {
@@ -334,7 +335,13 @@ mod tests {
         let mut extract = TarProcess::extract(out.path(), false).unwrap();
         let mut from = create.stdout().unwrap();
         let mut to = extract.stdin().unwrap();
-        std::io::copy(&mut from, &mut to).unwrap();
+        let mut archive = Vec::new();
+        from.read_to_end(&mut archive).unwrap();
+        // tar may close the pipe before the end padding: with a long one it does.
+        archive.resize(archive.len() + (1 << 20), 0);
+        if let Err(e) = to.write_all(&archive) {
+            assert_eq!(e.kind(), std::io::ErrorKind::BrokenPipe);
+        }
         drop(to);
         assert!(matches!(create.wait().unwrap().status, TarStatus::Ok));
         assert!(matches!(extract.wait().unwrap().status, TarStatus::Ok));

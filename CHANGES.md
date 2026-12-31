@@ -25,3 +25,4 @@
 ## 2026-12-31
 
 - Fixed: a delta that finds a renamed directory becomes a full backup even when R2 refuses to abort the upload, as it does with a bucket lock; the refusal is now a warning.
+- Fixed the `create_then_extract` test, which failed at times when tar closed its input before the end padding.
